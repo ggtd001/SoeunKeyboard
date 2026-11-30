@@ -1,9 +1,12 @@
-
-name: Build Amber Keyboard APK
+name: Build Soeun Keyboard APK
 
 on:
   workflow_dispatch:
   push:
+    branches: [main]
+    paths:
+      - 'AmberKeyboard*.zip'
+      - '.github/workflows/build.yml'
 
 permissions:
   contents: read
@@ -11,14 +14,29 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
-
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
+
+      - name: Restore permanent signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.SOEUN_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo '::error::Add SOEUN_KEYSTORE_BASE64 in Settings > Secrets and variables > Actions first.'
+            exit 1
+          fi
+          umask 077
+          mkdir -p "$HOME/.android"
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$HOME/.android/debug.keystore"
+          keytool -list -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey >/dev/null
 
       - uses: android-actions/setup-android@v4
         with:
@@ -30,15 +48,39 @@ jobs:
           gradle-version: '8.9'
 
       - name: Extract project
-        run: unzip -o AmberKeyboard*.zip
+        run: |
+          shopt -s nullglob
+          files=(AmberKeyboard*.zip)
+          if [ "${#files[@]}" -ne 1 ]; then
+            echo '::error::Keep exactly one AmberKeyboard*.zip at the repository root.'
+            exit 1
+          fi
+          unzip -oq "${files[0]}"
 
       - name: Build APK
         working-directory: AmberKeyboard
         run: gradle assembleDebug --stacktrace
 
+      - name: Verify APK signing certificate
+        run: |
+          set -euo pipefail
+          APK=AmberKeyboard/app/build/outputs/apk/debug/app-debug.apk
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          ACTUAL=$("$SDK/build-tools/35.0.0/apksigner" verify --print-certs "$APK" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | tr '[:upper:]' '[:lower:]')
+          EXPECTED=$(keytool -exportcert -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey | sha256sum | cut -d ' ' -f 1)
+          if [ "$ACTUAL" != "$EXPECTED" ] || [ -z "$ACTUAL" ]; then
+            echo '::error::APK signing certificate does not match the permanent key.'
+            exit 1
+          fi
+          echo "APK certificate SHA-256: $ACTUAL"
+
       - uses: actions/upload-artifact@v4
         with:
-          name: AmberKeyboard-APK
+          name: SoeunKeyboard-APK
           path: AmberKeyboard/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 7
+
+      - name: Remove signing key from runner
+        if: always()
+        run: rm -f "$HOME/.android/debug.keystore"
