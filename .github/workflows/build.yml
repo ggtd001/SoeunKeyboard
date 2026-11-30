@@ -24,20 +24,6 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Restore permanent signing key
-        env:
-          KEYSTORE_B64: ${{ secrets.SOEUN_KEYSTORE_BASE64 }}
-        run: |
-          set -euo pipefail
-          if [ -z "$KEYSTORE_B64" ]; then
-            echo '::error::Add SOEUN_KEYSTORE_BASE64 in Settings > Secrets and variables > Actions first.'
-            exit 1
-          fi
-          umask 077
-          mkdir -p "$HOME/.android"
-          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$HOME/.android/debug.keystore"
-          keytool -list -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey >/dev/null
-
       - uses: android-actions/setup-android@v4
         with:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
@@ -61,26 +47,39 @@ jobs:
         working-directory: AmberKeyboard
         run: gradle assembleDebug --stacktrace
 
-      - name: Verify APK signing certificate
+      - name: Sign APK with permanent key and verify
+        env:
+          KEYSTORE_B64: ${{ secrets.SOEUN_KEYSTORE_BASE64 }}
         run: |
           set -euo pipefail
-          APK=AmberKeyboard/app/build/outputs/apk/debug/app-debug.apk
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo '::error::SOEUN_KEYSTORE_BASE64 is missing.'
+            exit 1
+          fi
+          umask 077
+          KEY="$RUNNER_TEMP/soeun-permanent.jks"
+          trap 'rm -f "$KEY"' EXIT
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$KEY"
           SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          ACTUAL=$("$SDK/build-tools/35.0.0/apksigner" verify --print-certs "$APK" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | tr '[:upper:]' '[:lower:]')
-          EXPECTED=$(keytool -exportcert -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey | sha256sum | cut -d ' ' -f 1)
-          if [ "$ACTUAL" != "$EXPECTED" ] || [ -z "$ACTUAL" ]; then
+          SIGNER="$SDK/build-tools/35.0.0/apksigner"
+          APK=AmberKeyboard/app/build/outputs/apk/debug/app-debug.apk
+          mkdir -p signed
+          OUT=signed/SoeunKeyboard.apk
+          "$SIGNER" sign --ks "$KEY" --ks-key-alias androiddebugkey --ks-pass pass:android --key-pass pass:android --out "$OUT" "$APK"
+          REPORT=$("$SIGNER" verify --print-certs "$OUT")
+          printf '%s\n' "$REPORT"
+          ACTUAL=$(printf '%s\n' "$REPORT" | awk -F': ' '/^Signer #1 certificate SHA-256 digest:/{print $2}' | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+          EXPECTED=$(keytool -exportcert -keystore "$KEY" -storepass android -alias androiddebugkey | sha256sum | cut -d ' ' -f 1)
+          if [ -z "$ACTUAL" ] || [ "$ACTUAL" != "$EXPECTED" ]; then
             echo '::error::APK signing certificate does not match the permanent key.'
             exit 1
           fi
-          echo "APK certificate SHA-256: $ACTUAL"
+          echo 'Permanent signing certificate verified.'
 
       - uses: actions/upload-artifact@v4
         with:
           name: SoeunKeyboard-APK
-          path: AmberKeyboard/app/build/outputs/apk/debug/*.apk
+          path: signed/SoeunKeyboard.apk
           if-no-files-found: error
           retention-days: 7
 
-      - name: Remove signing key from runner
-        if: always()
-        run: rm -f "$HOME/.android/debug.keystore"
