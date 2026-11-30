@@ -43,9 +43,9 @@ jobs:
           fi
           unzip -oq "${files[0]}"
 
-      - name: Build APK
+      - name: Build optimized release APK
         working-directory: AmberKeyboard
-        run: gradle assembleDebug --stacktrace
+        run: gradle assembleRelease --stacktrace
 
       - name: Sign APK with permanent key and verify
         env:
@@ -62,7 +62,7 @@ jobs:
           printf '%s' "$KEYSTORE_B64" | base64 --decode > "$KEY"
           SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           SIGNER="$SDK/build-tools/35.0.0/apksigner"
-          APK=AmberKeyboard/app/build/outputs/apk/debug/app-debug.apk
+          APK=AmberKeyboard/app/build/outputs/apk/release/app-release-unsigned.apk
           mkdir -p signed
           OUT=signed/SoeunKeyboard.apk
           "$SIGNER" sign --ks "$KEY" --ks-key-alias androiddebugkey --ks-pass pass:android --key-pass pass:android --out "$OUT" "$APK"
@@ -82,4 +82,3 @@ jobs:
           path: signed/SoeunKeyboard.apk
           if-no-files-found: error
           retention-days: 7
-          
