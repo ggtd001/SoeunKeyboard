@@ -1,3 +1,4 @@
+
 name: Build Soeun Keyboard APK
 
 on:
@@ -14,6 +15,8 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
+    timeout-minutes: 40
+
     steps:
       - uses: actions/checkout@v5
         with:
@@ -35,45 +38,102 @@ jobs:
 
       - name: Extract project
         run: |
+          set -euo pipefail
           shopt -s nullglob
           files=(AmberKeyboard*.zip)
+
           if [ "${#files[@]}" -ne 1 ]; then
             echo '::error::Keep exactly one AmberKeyboard*.zip at the repository root.'
             exit 1
           fi
+
           unzip -oq "${files[0]}"
+
+      - name: Configure Maven Central mirror
+        working-directory: AmberKeyboard
+        run: |
+          set -euo pipefail
+
+          sed -i "s|mavenCentral()|maven { url = uri('https://maven-central.storage-download.googleapis.com/maven2/') }; mavenCentral()|g" settings.gradle
+
+          echo "Maven repository configuration:"
+          cat settings.gradle
 
       - name: Build optimized release APK
         working-directory: AmberKeyboard
-        run: gradle assembleRelease --stacktrace
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          MAX_ATTEMPTS=4
+          LOG="$RUNNER_TEMP/gradle-build.log"
+
+          for ((attempt=1; attempt<=MAX_ATTEMPTS; attempt++)); do
+            echo "Build attempt $attempt/$MAX_ATTEMPTS"
+
+            if gradle assembleRelease --stacktrace 2>&1 | tee "$LOG"; then
+              echo "Build successful."
+              exit 0
+            fi
+
+            if ! grep -Eiq 'status code 429|Too Many Requests|HTTP 429' "$LOG"; then
+              echo '::error::Build failed with a non-429 error.'
+              exit 1
+            fi
+
+            if [ "$attempt" -eq "$MAX_ATTEMPTS" ]; then
+              echo '::error::Maven rate limit persists after all retries.'
+              exit 1
+            fi
+
+            DELAY=$((60 * (2 ** (attempt - 1))))
+            echo "::warning::HTTP 429 detected. Retrying in ${DELAY}s."
+            sleep "$DELAY"
+          done
 
       - name: Sign APK with permanent key and verify
         env:
           KEYSTORE_B64: ${{ secrets.SOEUN_KEYSTORE_BASE64 }}
         run: |
           set -euo pipefail
+
           if [ -z "$KEYSTORE_B64" ]; then
             echo '::error::SOEUN_KEYSTORE_BASE64 is missing.'
             exit 1
           fi
+
           umask 077
           KEY="$RUNNER_TEMP/soeun-permanent.jks"
           trap 'rm -f "$KEY"' EXIT
+
           printf '%s' "$KEYSTORE_B64" | base64 --decode > "$KEY"
+
           SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           SIGNER="$SDK/build-tools/35.0.0/apksigner"
           APK=AmberKeyboard/app/build/outputs/apk/release/app-release-unsigned.apk
+
           mkdir -p signed
           OUT=signed/SoeunKeyboard.apk
-          "$SIGNER" sign --ks "$KEY" --ks-key-alias androiddebugkey --ks-pass pass:android --key-pass pass:android --out "$OUT" "$APK"
+
+          "$SIGNER" sign \
+            --ks "$KEY" \
+            --ks-key-alias androiddebugkey \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --out "$OUT" "$APK"
+
           REPORT=$("$SIGNER" verify --print-certs "$OUT")
           printf '%s\n' "$REPORT"
+
           ACTUAL=$(printf '%s\n' "$REPORT" | awk -F': ' '/^Signer #1 certificate SHA-256 digest:/{print $2}' | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+
           EXPECTED=$(keytool -exportcert -keystore "$KEY" -storepass android -alias androiddebugkey | sha256sum | cut -d ' ' -f 1)
+
           if [ -z "$ACTUAL" ] || [ "$ACTUAL" != "$EXPECTED" ]; then
             echo '::error::APK signing certificate does not match the permanent key.'
             exit 1
           fi
+
           echo 'Permanent signing certificate verified.'
 
       - uses: actions/upload-artifact@v6
